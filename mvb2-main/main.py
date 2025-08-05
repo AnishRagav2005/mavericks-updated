@@ -22,6 +22,32 @@ from assessment_cache import (
     get_video_recommendations
 )
 
+# Import Firebase user registration helper
+from firebase_user_utils import register_user_if_not_exists
+
+from fastapi import Body
+
+# Init FastAPI
+app = FastAPI(title="Resume Skill Extractor & Assessment System", version="2.0.0")
+
+@app.post("/register_user")
+async def register_user(email: str = Body(...), password: str = Body(...), name: str = Body(None), age: int = Body(None), gender: str = Body(None), location: str = Body(None)):
+    """
+    Register a new user in Firebase Auth (if not present) and store their data in Firestore.
+    """
+    user_data = {
+        "name": name,
+        "email": email,
+        "age": age,
+        "gender": gender,
+        "location": location
+    }
+    result = register_user_if_not_exists(email, password, user_data)
+    if "error" in result:
+        raise HTTPException(status_code=500, detail=result["error"])
+    return {"success": True, **result}
+
+
 # Load .env
 load_dotenv()
 
@@ -44,9 +70,6 @@ if cohere_key:
 else:
     print("⚠️ No Cohere API key found - assessment features will be limited")
     cohere_client = None
-
-# Init FastAPI
-app = FastAPI(title="Resume Skill Extractor & Assessment System", version="2.0.0")
 
 # CORS settings (for frontend access)
 app.add_middleware(
@@ -73,7 +96,9 @@ class AssessmentRequest(BaseModel):
 class AssessmentSubmission(BaseModel):
     assessment_id: str
     answers: Dict[str, str]
-    time_taken: int  # in minutes
+    skills: List[str]
+    questions: List[Dict]
+    time_taken: Optional[int] = None # in minutes
 
 class AssessmentResult(BaseModel):
     assessment_id: str
@@ -218,28 +243,33 @@ def generate_assessment_with_cohere(skills: List[str], difficulty: str = "interm
     try:
         print(f"🤖 Generating AI assessment for {len(skills)} skills...")
         prompt = f"""
-        Create a technical assessment for the following skills: {', '.join(skills)}
-        Difficulty level: {difficulty}
-        
-        Generate 5 multiple choice questions (1 question per skill) with the following format:
-        {{
-            "assessment_id": "unique_id_here",
-            "title": "Technical Skills Assessment",
-            "difficulty": "{difficulty}",
-            "skills_tested": {skills},
-            "questions": [
-                {{
-                    "id": "q1",
-                    "skill": "skill_name",
-                    "question": "Question text here?",
-                    "options": ["A", "B", "C", "D"],
-                    "correct_answer": "A",
-                    "explanation": "Why this is correct"
-                }}
-            ]
-        }}
-        
-        Make questions practical and relevant to real-world scenarios. Return ONLY the JSON, no additional text.
+Create a technical skills assessment with {min(len(skills), 5)} multiple-choice questions for these skills: {', '.join(skills)}.
+Difficulty level: {difficulty}
+
+Return a JSON object in this exact format:
+{{
+  "assessment_id": "unique_id",
+  "title": "Technical Skills Assessment", 
+  "difficulty": "{difficulty}",
+  "skills_tested": {skills},
+  "questions": [
+    {{
+      "id": "q1",
+      "skill": "{skills[0] if skills else 'programming'}",
+      "question": "What is the primary purpose of {skills[0] if skills else 'programming'}?",
+      "options": [
+        "Option A: Web development and user interfaces",
+        "Option B: Data analysis and processing", 
+        "Option C: System programming and performance",
+        "Option D: All of the above applications"
+      ],
+      "correct_answer": "Option D: All of the above applications",
+      "explanation": "This technology can be used across multiple domains in software development"
+    }}
+  ]
+}}
+
+Generate {min(len(skills), 5)} questions total. Each question must have exactly 4 options in the format "Option X: Description". Return ONLY the JSON object, no other text.
         """
         
         response = cohere_client.generate(
@@ -251,8 +281,9 @@ def generate_assessment_with_cohere(skills: List[str], difficulty: str = "interm
         
         # Parse the response
         assessment_text = response.generations[0].text.strip()
-        
-        # Try to extract JSON from the response
+        print(f"[Cohere raw output] {assessment_text}")
+
+        # Try to extract JSON from the response robustly
         try:
             # Find JSON in the response
             start_idx = assessment_text.find('{')
@@ -262,19 +293,34 @@ def generate_assessment_with_cohere(skills: List[str], difficulty: str = "interm
                 assessment_data = json.loads(json_str)
             else:
                 raise Exception("No JSON found in response")
-        except json.JSONDecodeError:
+        except Exception as e:
             # If JSON parsing fails, create a structured response
-            print(f"⚠️ JSON parsing failed, creating structured assessment from: {assessment_text[:100]}...")
+            print(f"⚠️ JSON parsing failed: {e}\nCreating structured assessment from: {assessment_text[:100]}...")
             assessment_data = create_structured_assessment(skills, difficulty, assessment_text)
-        
+
+        # Validate the structure of the assessment_data
+        valid = (
+            isinstance(assessment_data, dict)
+            and isinstance(assessment_data.get("questions"), list)
+            and all(
+                isinstance(q, dict) and
+                "id" in q and "skill" in q and "question" in q and "options" in q and "correct_answer" in q
+                for q in assessment_data.get("questions", [])
+            )
+        )
+        if not valid:
+            print("[Warning] Assessment data structure invalid. Falling back to structured assessment.")
+            assessment_data = create_structured_assessment(skills, difficulty, assessment_text)
+
         # Add timestamp and source
         assessment_data["created_at"] = int(time.time())
         assessment_data["source"] = "ai_generated"
-        
+
         # Cache AI-generated assessments
         if len(skills) == 1:
             cache_assessment(skills[0], difficulty, assessment_data)
-        
+
+        print(f"[Final assessment object] {json.dumps(assessment_data, indent=2)[:500]} ...")
         print(f"✅ Generated AI assessment for {len(skills)} skills")
         return assessment_data
         
@@ -284,45 +330,98 @@ def generate_assessment_with_cohere(skills: List[str], difficulty: str = "interm
         return create_structured_assessment(skills, difficulty, f"Assessment for {', '.join(skills)}")
 
 def create_structured_assessment(skills: List[str], difficulty: str, response_text: str) -> Dict:
-    """Create structured assessment from Cohere response"""
+    """Create structured assessment with proper multiple-choice format"""
     import uuid
     
-    # Pre-defined questions for common skills
+    # Enhanced pre-defined questions for common skills with proper option format
     skill_questions = {
         "JavaScript": {
             "question": "What is the correct way to declare a variable in JavaScript?",
-            "options": ["var x = 5;", "variable x = 5;", "v x = 5;", "declare x = 5;"],
-            "correct_answer": "var x = 5;",
+            "options": [
+                "Option A: var x = 5;",
+                "Option B: variable x = 5;",
+                "Option C: v x = 5;",
+                "Option D: declare x = 5;"
+            ],
+            "correct_answer": "Option A: var x = 5;",
             "explanation": "var is the traditional way to declare variables in JavaScript"
         },
         "Python": {
             "question": "Which of the following is used to create a list in Python?",
-            "options": ["[]", "()", "{}", "<>"],
-            "correct_answer": "[]",
+            "options": [
+                "Option A: []",
+                "Option B: ()",
+                "Option C: {}",
+                "Option D: <>"
+            ],
+            "correct_answer": "Option A: []",
             "explanation": "Square brackets [] are used to create lists in Python"
         },
         "Java": {
             "question": "What is the main method signature in Java?",
             "options": [
-                "public static void main(String[] args)",
-                "public void main(String[] args)",
-                "static void main(String[] args)",
-                "public static main(String[] args)"
+                "Option A: public static void main(String[] args)",
+                "Option B: public void main(String[] args)",
+                "Option C: static void main(String[] args)",
+                "Option D: public static main(String[] args)"
             ],
-            "correct_answer": "public static void main(String[] args)",
+            "correct_answer": "Option A: public static void main(String[] args)",
             "explanation": "The main method must be public, static, and return void"
         },
         "React": {
             "question": "What hook is used to manage state in functional components?",
-            "options": ["useState", "useEffect", "useContext", "useReducer"],
-            "correct_answer": "useState",
+            "options": [
+                "Option A: useState",
+                "Option B: useEffect",
+                "Option C: useContext",
+                "Option D: useReducer"
+            ],
+            "correct_answer": "Option A: useState",
             "explanation": "useState is the primary hook for managing state in functional components"
         },
         "SQL": {
             "question": "Which SQL command is used to retrieve data from a database?",
-            "options": ["SELECT", "INSERT", "UPDATE", "DELETE"],
-            "correct_answer": "SELECT",
+            "options": [
+                "Option A: SELECT",
+                "Option B: INSERT",
+                "Option C: UPDATE",
+                "Option D: DELETE"
+            ],
+            "correct_answer": "Option A: SELECT",
             "explanation": "SELECT is used to retrieve data from database tables"
+        },
+        "Node.js": {
+            "question": "What is Node.js primarily used for?",
+            "options": [
+                "Option A: Server-side JavaScript development",
+                "Option B: Client-side styling",
+                "Option C: Database management",
+                "Option D: Image processing"
+            ],
+            "correct_answer": "Option A: Server-side JavaScript development",
+            "explanation": "Node.js is a runtime environment for executing JavaScript on the server side"
+        },
+        "HTML": {
+            "question": "Which HTML tag is used to create a hyperlink?",
+            "options": [
+                "Option A: <a>",
+                "Option B: <link>",
+                "Option C: <href>",
+                "Option D: <url>"
+            ],
+            "correct_answer": "Option A: <a>",
+            "explanation": "The <a> tag with href attribute is used to create hyperlinks"
+        },
+        "CSS": {
+            "question": "Which CSS property is used to change the text color?",
+            "options": [
+                "Option A: color",
+                "Option B: text-color",
+                "Option C: font-color",
+                "Option D: text-style"
+            ],
+            "correct_answer": "Option A: color",
+            "explanation": "The 'color' property sets the color of text content"
         }
     }
     
@@ -339,19 +438,19 @@ def create_structured_assessment(skills: List[str], difficulty: str, response_te
                 "explanation": q_data["explanation"]
             })
         else:
-            # Generic question for unknown skills
+            # Generic question for unknown skills with proper format
             questions.append({
                 "id": f"q{i+1}",
                 "skill": skill,
-                "question": f"What is {skill} primarily used for?",
+                "question": f"What is {skill} primarily used for in software development?",
                 "options": [
-                    "Web development",
-                    "Data analysis", 
-                    "System programming",
-                    "All of the above"
+                    "Option A: Web development and user interfaces",
+                    "Option B: Data analysis and processing", 
+                    "Option C: System programming and performance",
+                    "Option D: All of the above applications"
                 ],
-                "correct_answer": "All of the above",
-                "explanation": f"{skill} can be used in various contexts"
+                "correct_answer": "Option D: All of the above applications",
+                "explanation": f"{skill} is a versatile technology that can be used across multiple domains in software development"
             })
     
     return {
@@ -812,4 +911,3 @@ def get_user_data(email: str):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=8002)
-

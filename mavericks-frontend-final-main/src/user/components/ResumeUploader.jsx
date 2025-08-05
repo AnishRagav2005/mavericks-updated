@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import SkillChart from './SkillChart';
 
 const ResumeUploader = () => {
   const [file, setFile] = useState(null);
@@ -7,7 +8,9 @@ const ResumeUploader = () => {
   const [error, setError] = useState("");
   const [assessment, setAssessment] = useState(null); // new state
   const [difficulty, setDifficulty] = useState("medium"); // new state
-  
+  const [selectedAnswers, setSelectedAnswers] = useState({}); // new state
+  const [analysisResult, setAnalysisResult] = useState(null); // new state
+
   // User information state
   const [userInfo, setUserInfo] = useState({
     name: "",
@@ -22,6 +25,10 @@ const ResumeUploader = () => {
     setError("");
     setSkills([]);
     setAssessment(null);
+  };
+
+  const handleAnswerChange = (questionId, answer) => {
+    setSelectedAnswers((prev) => ({ ...prev, [questionId]: answer }));
   };
 
   const handleUpload = async () => {
@@ -77,6 +84,37 @@ const ResumeUploader = () => {
       } else {
         setError("Unexpected response from server.");
       }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSubmitAssessment = async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const response = await fetch("http://localhost:8002/submit_assessment", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          assessment_id: assessment.assessment_id,
+          answers: selectedAnswers,
+          skills: skills,
+          questions: assessment.questions,
+        }),
+      });
+
+      if (!response.ok) {
+        const err = await response.json();
+        throw new Error(err.detail || "Failed to submit assessment");
+      }
+
+      const result = await response.json();
+      setAnalysisResult(result.analysis);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -235,15 +273,67 @@ const ResumeUploader = () => {
         </div>
       )}
 
-      {assessment && (
+      {assessment && !analysisResult && (
         <div style={{ marginTop: "2rem" }}>
           <h3>Generated Assessment</h3>
-          <ul>
+          <ul style={{ listStyle: "none", padding: 0 }}>
             {assessment.questions.map((q, index) => (
-              <li key={q.id}>
-                <strong>Q{index + 1}:</strong> {q.question}
-                <br />
-                <em>Options:</em> {q.options.join(", ")}
+              <li key={q.id} style={{ marginBottom: "1rem" }}>
+                <strong>
+                  Q{index + 1}: {q.question}
+                </strong>
+                <div style={{ marginLeft: "1rem", marginTop: "0.5rem" }}>
+                  {q.options.map((option, optionIndex) => (
+                    <div key={optionIndex}>
+                      <input
+                        type="radio"
+                        id={`${q.id}-${optionIndex}`}
+                        name={q.id}
+                        value={option}
+                        onChange={(e) => handleAnswerChange(q.id, e.target.value)}
+                        checked={selectedAnswers[q.id] === option}
+                      />
+                      <label htmlFor={`${q.id}-${optionIndex}`} style={{ marginLeft: "0.5rem" }}>
+                        {option}
+                      </label>
+                    </div>
+                  ))}
+                </div>
+              </li>
+            ))}
+          </ul>
+          <button onClick={handleSubmitAssessment} disabled={loading}>
+            {loading ? "Submitting..." : "Submit Assessment"}
+          </button>
+        </div>
+      )}
+
+      {analysisResult && (
+        <div style={{ marginTop: "2rem" }}>
+          <h3>Assessment Results</h3>
+          <p>
+            <strong>Overall Score:</strong> {analysisResult.score.toFixed(2)}%
+          </p>
+          <h4>Skill Scores:</h4>
+          <div style={{ maxWidth: '600px', margin: '2rem auto' }}>
+            <SkillChart skillScores={analysisResult.skill_scores} />
+          </div>
+          <ul>
+            {analysisResult.skill_scores.map((item) => (
+              <li key={item.skill}>
+                {item.skill}: {item.score.toFixed(2)}%
+              </li>
+            ))}
+          </ul>
+          <h4>Analysis:</h4>
+          <p>{analysisResult.improvement_plan}</p>
+          <h4>Recommended Videos:</h4>
+          <ul>
+            {analysisResult.recommendations.map((rec) => (
+              <li key={rec.title}>
+                <a href={rec.url} target="_blank" rel="noopener noreferrer">
+                  {rec.title}
+                </a>
               </li>
             ))}
           </ul>
